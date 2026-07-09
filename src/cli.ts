@@ -1,5 +1,9 @@
 #!/usr/bin/env bun
 
+// Populate process.env from ~/.gbrain/.env before anything reads it, so gbrain's
+// keys (OPENAI_API_KEY etc.) come from its own dotfile rather than a global shell
+// export. MUST stay first so the env is set before other modules load.
+import './core/load-dotenv.ts';
 import { installSigchldHandler } from './core/zombie-reap.ts';
 installSigchldHandler();
 
