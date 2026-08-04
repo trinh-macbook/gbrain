@@ -383,7 +383,11 @@ const get_page: Operation = {
     include_deleted: { type: 'boolean', description: 'v0.26.5: surface soft-deleted pages with deleted_at populated (default: false). Used by restore workflows.' },
   },
   handler: async (ctx, p) => {
-    const slug = p.slug as string;
+    const requestedSlug = p.slug as string;
+    // Page keys are persisted in lowercase by validateSlug. Normalize exact
+    // reads too so a caller can immediately get a page using the same mixed-
+    // case spelling accepted by put_page.
+    const slug = requestedSlug.toLowerCase();
     const fuzzy = (p.fuzzy as boolean) || false;
     const includeDeleted = (p.include_deleted as boolean) === true;
     // v0.31.8 (D20): thread ctx.sourceId through read-side ops. Only pass
@@ -407,7 +411,7 @@ const get_page: Operation = {
     }
 
     if (!page) {
-      throw new OperationError('page_not_found', `Page not found: ${slug}`, includeDeleted ? 'Check the slug or use fuzzy: true' : 'Page may be soft-deleted; pass include_deleted: true to verify');
+      throw new OperationError('page_not_found', `Page not found: ${requestedSlug}`, includeDeleted ? 'Check the slug or use fuzzy: true' : 'Page may be soft-deleted; pass include_deleted: true to verify');
     }
 
     const tags = await ctx.engine.getTags(page.slug, sourceOpts);
@@ -510,6 +514,10 @@ const put_page: Operation = {
       noEmbed,
       ...(ctx.sourceId ? { sourceId: ctx.sourceId } : {}),
     });
+    // importFromContent returns the canonical persisted key (notably,
+    // lowercase). Every post-write hook must use it rather than the caller's
+    // original spelling or it will silently miss the page just written.
+    const writtenSlug = result.slug;
 
     // Auto-link post-hook: runs AFTER importFromContent (which is its own
     // transaction). Runs even on status='skipped' so reconciliation catches drift
@@ -544,7 +552,7 @@ const put_page: Operation = {
       try {
         const enabled = await isAutoLinkEnabled(ctx.engine);
         if (enabled) {
-          autoLinks = await runAutoLink(ctx.engine, slug, result.parsedPage, ctx.sourceId ? { sourceId: ctx.sourceId } : undefined);
+          autoLinks = await runAutoLink(ctx.engine, writtenSlug, result.parsedPage, ctx.sourceId ? { sourceId: ctx.sourceId } : undefined);
         }
       } catch (e) {
         autoLinks = { error: e instanceof Error ? e.message : String(e) };
@@ -560,7 +568,7 @@ const put_page: Operation = {
           const entries = parseTimelineEntries(fullContent);
           if (entries.length > 0) {
             const batch = entries.map(e => ({
-              slug,
+              slug: writtenSlug,
               date: e.date,
               summary: e.summary,
               detail: e.detail || '',
@@ -592,7 +600,7 @@ const put_page: Operation = {
       const { runFactsBackstop } = await import('./facts/backstop.ts');
       const r = await runFactsBackstop(
         {
-          slug,
+          slug: writtenSlug,
           type: result.parsedPage!.type,
           compiled_truth: result.parsedPage!.compiled_truth,
           frontmatter: result.parsedPage!.frontmatter,

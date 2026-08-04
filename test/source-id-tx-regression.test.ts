@@ -239,6 +239,34 @@ describe('addLink rewrites the cross-product into a source-qualified JOIN', () =
 describe('importFromContent threads sourceId through the entire transaction body', () => {
   const IMP_SLUG = 'topics/regression-import-thread';
 
+  test('canonicalizes a mixed-case slug before tag and chunk reconciliation', async () => {
+    const inputSlug = 'agent:user_AbC123:sample-agent:skill@v1';
+    const canonicalSlug = inputSlug.toLowerCase();
+    const md = `---
+type: guide
+title: Mixed-case slug regression
+tags: [snapshot]
+---
+
+Snapshot body used to prove transaction-wide slug canonicalization.
+`;
+
+    // Pre-fix, putPage lowercased the INSERT key but addTag retained inputSlug,
+    // reported "page ... not found", and rolled the entire transaction back.
+    const result = await importFromContent(engine, inputSlug, md, { noEmbed: true });
+
+    expect(result.status).toBe('imported');
+    expect(result.slug).toBe(canonicalSlug);
+    expect((await engine.getPage(canonicalSlug))?.slug).toBe(canonicalSlug);
+    expect(await engine.getTags(canonicalSlug)).toEqual(['snapshot']);
+
+    const mixedCaseRows = await engine.executeRaw<{ count: number }>(
+      `SELECT count(*)::int AS count FROM pages WHERE slug = $1`,
+      [inputSlug],
+    );
+    expect(mixedCaseRows[0].count).toBe(0);
+  });
+
   test('importFromContent under source=testsrc does not fabricate a (default, slug) duplicate', async () => {
     // Pre-seed a default-source row at the same slug to prove the fix actually
     // discriminates: pre-fix, importing under testsrc would have ALSO touched
@@ -510,6 +538,34 @@ describe('v0.31.8 op-handler ctx.sourceId threading', () => {
     await engine.putPage(TAG_SLUG, {
       type: 'concept', title: 'Testsrc tag target', compiled_truth: '.',
     }, { sourceId: 'testsrc' });
+  });
+
+  test('put_page keeps post-write hooks on the canonical mixed-case slug', async () => {
+    const inputSlug = 'agent:user_XyZ789:sample-agent:skill@v1';
+    const canonicalSlug = inputSlug.toLowerCase();
+    const result = await getOp('put_page').handler(makeCtx(engine), {
+      slug: inputSlug,
+      content: `---
+type: guide
+title: Mixed-case operation regression
+tags: [snapshot]
+---
+
+## Timeline
+
+- **2026-08-04** | Snapshot created
+`,
+    }) as Record<string, any>;
+
+    expect(result.slug).toBe(canonicalSlug);
+    expect(result.auto_timeline.created).toBe(1);
+    expect(await engine.getTags(canonicalSlug)).toEqual(['snapshot']);
+    expect((await engine.getTimeline(canonicalSlug)).length).toBe(1);
+
+    const fetched = await getOp('get_page').handler(makeCtx(engine), {
+      slug: inputSlug,
+    }) as Record<string, any>;
+    expect(fetched.slug).toBe(canonicalSlug);
   });
 
   test('add_tag handler with ctx.sourceId=testsrc tags only the testsrc row', async () => {

@@ -14,6 +14,7 @@ import type { ChunkInput, PageInput, PageType } from './types.ts';
 import { computeEffectiveDate } from './effective-date.ts';
 import { MARKDOWN_CHUNKER_VERSION } from './chunkers/recursive.ts';
 import { logSlugFallback } from './audit-slug-fallback.ts';
+import { validateSlug } from './utils.ts';
 
 /**
  * v0.20.0 Cathedral II Layer 8 D2 — markdown fence extraction helper.
@@ -216,6 +217,14 @@ export async function importFromContent(
     forceRechunk?: boolean;
   } = {},
 ): Promise<ImportResult> {
+  // Canonicalize once before any read or transaction work. putPage also
+  // normalizes as a last-line engine invariant, but the rest of this pipeline
+  // performs source-scoped lookups by slug. If only putPage lowercases a
+  // mixed-case slug, the following getTags/addTag/upsertChunks calls look for
+  // the original spelling, fail to see the row just inserted, and roll the
+  // whole transaction back.
+  slug = validateSlug(slug);
+
   // v0.18.0+ multi-source: when caller is syncing under a non-default source,
   // every per-page tx call must carry `sourceId` so writes target the right
   // (source_id, slug) row. Pre-fix, putPage relied on the schema DEFAULT and
