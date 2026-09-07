@@ -142,7 +142,7 @@
   "migrations/v0.9.1.md": "75761bad6c0ad37b69ec8197c6a678bb6a1484f9a76e4b70f2d1e86dc80102b3",
   "minion-orchestrator/SKILL.md": "0b6799dbe6bccc83984371545db0d1d6216d152578d035bb869471cca7ab9b69",
   "minion-orchestrator/routing-eval.jsonl": "501ed2e19cb16847ff8425219d246b7a774de1accd42cb28fd44edbb64204992",
-  "perplexity-research/SKILL.md": "c25f5c471cbe3c6e0f975d8397e8382b00a85f8aa75302231d53c52855369e97",
+  "perplexity-research/SKILL.md": "9c01ff2a88de705059110fbd03ecd22946d97783d4041dead228a12a0019a8e1",
   "perplexity-research/routing-eval.jsonl": "f1a40d87e710d5d2acd602a372d83f46c95da022b6e635228fffeaacb3bb2b27",
   "plugin-exclusions.json": "72b1aa20994cab46c5df4837e4b6703ca8fdc94d59ee3ee0e663cf87a19a5554",
   "plugin-lanes.json": "1ee1d2b71e0cabeb859b5018f0235d317cd2532f8d555fc910c6b66a4f8a6958",
