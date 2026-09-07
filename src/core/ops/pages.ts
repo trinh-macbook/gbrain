@@ -21,6 +21,7 @@ import { sanitizeRemoteBody } from '../remote-body.ts';
 import type { WriterLintPayload } from '../output/post-write.ts';
 import { getContentFlag } from '../quarantine.ts';
 import { bumpLastRetrievedAt } from '../last-retrieved.ts';
+import { validateSlug } from '../utils.ts';
 import { resolveExcludePrivatePages, isPrivatePage, findPrivateOnlySlugs } from '../search/private-visibility.ts';
 import { LIST_PAGES_DESCRIPTION, CAPTURE_DESCRIPTION } from '../operations-descriptions.ts';
 import { OperationError } from './contract.ts';
@@ -109,7 +110,12 @@ const get_page: Operation = {
     source_id: { type: 'string', description: "#4329: scope the lookup to a single source (a multi-source brain can hold the same slug in several sources). Defaults to ctx.sourceId / the caller's grant. '__all__' spans every source for trusted local callers, your granted sources for remote callers." },
   },
   handler: async (ctx, p) => {
-    const slug = p.slug as string;
+    const requestedSlug = p.slug as string;
+    // Page keys are persisted lowercased (validateSlug, applied at the top of
+    // importFromContent). Normalize the exact read too, so a caller can read
+    // back a page using the same mixed-case spelling put_page accepted.
+    // Case-only; the caller's spelling is still echoed in error messages.
+    const slug = requestedSlug.toLowerCase();
     const fuzzy = (p.fuzzy as boolean) || false;
     const includeDeleted = (p.include_deleted as boolean) === true;
     const includeContent = (p.include_content as boolean) === true;
@@ -472,6 +478,15 @@ const put_page: Operation = {
     // put_page, and otherwise have write-through rewrite the victim's file
     // with falsified provenance. Dedup returns status 'skipped' without
     // touching the DB, so throwing here leaves nothing to roll back.
+    // #430 follow-through: importFromContent canonicalizes the slug it persists
+    // (validateSlug lowercases). The post-write hooks below must address that
+    // persisted key, not the caller's spelling, or a mixed-case put_page
+    // silently skips autolink / timeline / facts / chronicle. Deliberately a
+    // case-only normalization and NOT `result.slug` — the dedup pre-check can
+    // resolve result.slug to a DIFFERENT page (fenced immediately below), and
+    // the hooks must not follow it there.
+    const writtenSlug = validateSlug(slug);
+
     if (result.slug && result.slug !== slug) {
       // Deliberately does NOT name the resolved slug: it belongs to a page
       // outside the fence, and echoing it would turn frontmatter-id guessing
@@ -636,7 +651,7 @@ const put_page: Operation = {
           // ctx.sourceId is REQUIRED on OperationContext (v0.34 D4) — always
           // pass it so the reconciliation reads/writes AND the advisory lock
           // key stay scoped to the source this put_page targets.
-          autoLinks = await runAutoLink(ctx.engine, slug, result.parsedPage, { sourceId: ctx.sourceId });
+          autoLinks = await runAutoLink(ctx.engine, writtenSlug, result.parsedPage, { sourceId: ctx.sourceId });
         }
       } catch (e) {
         autoLinks = { error: e instanceof Error ? e.message : String(e) };
@@ -659,7 +674,7 @@ const put_page: Operation = {
             // the (page_id, date, summary, source) dedup collapses
             // re-extractions of the same bullet.
             const batch = entries.map(e => ({
-              slug,
+              slug: writtenSlug,
               date: e.date,
               source: e.source,
               summary: e.summary,
@@ -712,7 +727,7 @@ const put_page: Operation = {
       const { runFactsBackstop } = await import('../facts/backstop.ts');
       const r = await runFactsBackstop(
         {
-          slug,
+          slug: writtenSlug,
           type: result.parsedPage!.type,
           compiled_truth: result.parsedPage!.compiled_truth,
           frontmatter: result.parsedPage!.frontmatter,
@@ -757,7 +772,7 @@ const put_page: Operation = {
         const { runChronicleBackstop } = await import('../chronicle/backstop.ts');
         const r = await runChronicleBackstop(
           {
-            slug,
+            slug: writtenSlug,
             type: result.parsedPage.type,
             compiled_truth: result.parsedPage.compiled_truth,
             frontmatter: result.parsedPage.frontmatter,
