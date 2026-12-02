@@ -699,9 +699,11 @@ export type ResolveQuality = 'correct' | 'incorrect' | 'partial' | 'unresolvable
 
 /**
  * The row identity a caller read before deciding to resolve: which call it
- * believes sits at the row number. Compared by exact string equality against
- * the PARSED fence cells (trimmed, strikethrough stripped, `\|` decoded);
- * `source` null or '' means "no source cell".
+ * believes sits at the row number: the PARSED fence cells (strikethrough
+ * stripped, `\|` decoded — what takes_list shows). Each field is trimmed like
+ * the parser trims a cell, then compared by exact string equality; `source`
+ * null or '' means "no source cell". One rule for md and mirror:
+ * src/core/takes-identity.ts.
  */
 export interface ExpectedTakeIdentity {
   claim: string;
@@ -739,17 +741,25 @@ function identityMismatches(row: ParsedTake, expected: ExpectedTakeIdentity): st
   return diffs;
 }
 
-function assertValidExpectation(expected: ExpectedTakeIdentity | undefined): void {
-  if (expected === undefined) return;
+/**
+ * Validate + normalize an expectation to the fence parser's cell identity
+ * (JS trim — the same rule the mirror compare uses, src/core/takes-identity.ts).
+ * Blank claim/holder after trimming is refused: an empty expectation must
+ * never pass as "no guard".
+ */
+function normalizeExpectation(expected: ExpectedTakeIdentity | undefined): ExpectedTakeIdentity | undefined {
+  if (expected === undefined) return undefined;
   if (expected === null || typeof expected !== 'object'
-    || typeof expected.claim !== 'string' || expected.claim.length === 0
-    || typeof expected.holder !== 'string' || expected.holder.length === 0
-    || (expected.source !== null && typeof expected.source !== 'string')) {
+    || typeof expected.claim !== 'string' || expected.claim.trim().length === 0
+    || typeof expected.holder !== 'string' || expected.holder.trim().length === 0
+    || (expected.source != null && typeof expected.source !== 'string')) {
     throw new TakesWriteError(
       'invalid_input',
       'expected row identity needs non-empty claim and holder strings and a source string ("" or null = no source cell).',
     );
   }
+  const source = expected.source == null ? '' : expected.source.trim();
+  return { claim: expected.claim.trim(), holder: expected.holder.trim(), source: source.length > 0 ? source : null };
 }
 
 export async function resolveTakeOnPage(
@@ -760,7 +770,7 @@ export async function resolveTakeOnPage(
   assertSafeCellText('evidence', input.evidence);
   assertSafeCellText('unit', input.unit);
   assertSafeCellText('resolved_by', input.resolvedBy);
-  assertValidExpectation(input.expected);
+  const expected = normalizeExpectation(input.expected);
   return withTakesLock(target, async () => {
     const pageId = await getPageId(target.engine, target.slug, target.sourceId);
     const { path, writeRoot } = await resolveTakesFilePath(
@@ -775,8 +785,8 @@ export async function resolveTakeOnPage(
     // or superseded at this row number must report the mismatch) and before
     // any write. findFenceRow ran first, so a holder-fenced row still presents
     // as row_not_found and the compare never reveals hidden content.
-    if (input.expected) {
-      const diffs = identityMismatches(targetRow, input.expected);
+    if (expected) {
+      const diffs = identityMismatches(targetRow, expected);
       if (diffs.length > 0) {
         throw new TakesWriteError(
           'row_identity_mismatch',
@@ -817,7 +827,7 @@ export async function resolveTakeOnPage(
     // With an expectation, the mirror resolve carries the (just-verified)
     // fence identity so the DB row is resolved only if it holds the same call
     // — one atomic conditional UPDATE in the engine, never by address alone.
-    const mirrorExpected: TakeRowIdentity | undefined = input.expected
+    const mirrorExpected: TakeRowIdentity | undefined = expected
       ? { claim: targetRow.claim, holder: targetRow.holder, source: targetRow.source ?? null }
       : undefined;
     const resolveArgs = {

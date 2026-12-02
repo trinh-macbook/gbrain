@@ -65,12 +65,15 @@ export function validateParams(op: Operation, params: Record<string, unknown>): 
  *   - Type-mismatched junk is untouched — `limit: ""` keeps its loud
  *     "must be a number" error rather than silently succeeding.
  *   - Undeclared keys are untouched (they were already ignored).
+ *   - Params declared `presenceSignificant` are untouched — their handler
+ *     must see an explicit empty value (e.g. takes_resolve's expected_*
+ *     guard, where "" must be refused, not read as "no guard").
  * Copy-on-write: callers' param objects are never mutated.
  */
 export function normalizeOptionalParams(op: Operation, params: Record<string, unknown>): Record<string, unknown> {
   let out: Record<string, unknown> | null = null;
   for (const [key, def] of Object.entries(op.params)) {
-    if (def.required) continue;
+    if (def.required || def.presenceSignificant) continue;
     const val = params[key];
     const isAbsentIdiom = val === null || (val === '' && def.type === 'string');
     if (!isAbsentIdiom) continue;

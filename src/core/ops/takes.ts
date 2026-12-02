@@ -521,50 +521,58 @@ const takes_supersede: Operation = {
   },
 };
 
+const EXPECTED_IDENTITY_PARAMS = ['expected_claim', 'expected_holder', 'expected_source'] as const;
+const EXPECTATION_HINT =
+  'Pass expected_claim + expected_holder (+ expected_source when the row has one) as non-empty strings, or omit all three keys.';
+
 /**
- * takes_resolve's optional expected row identity. expected_claim +
- * expected_holder turn the expectation on and must come together (one
- * without the other, a non-string, or an empty value → invalid_params).
- * expected_source completes it: a non-empty string must equal the row's
- * source cell; absent / "" / null all mean "the row has NO source cell" —
- * one canonical absence, because the MCP dispatch layer already normalizes
- * "" and null on optional params to "not provided" (validate-params.ts), so
- * a separate "missing source" state could not be expressed over MCP. A
- * forgotten expected_source therefore fails CLOSED (mismatch) on a row that
- * has a source. expected_source alone (no claim/holder) → invalid_params.
+ * takes_resolve's optional expected row identity.
+ *
+ * ON/OFF is decided by key PRESENCE: passing ANY expected_* key — even as ""
+ * or null — turns the guard on. The three params are `presenceSignificant`,
+ * so MCP dispatch keeps ""/null instead of normalizing them away (an empty
+ * expectation must be refused, never read as "no guard"); direct in-process
+ * callers see their raw params anyway. Only `undefined` (key absent) is off.
+ *
+ * Once on: expected_claim and expected_holder are required, must be strings,
+ * and must be non-blank after trimming → otherwise invalid_params, nothing
+ * written. expected_source: omitted / null / "" / blank = "the row has NO
+ * source cell"; a non-string → invalid_params.
+ *
+ * All three are normalized like the fence parser reads a cell (JS trim; see
+ * src/core/takes-identity.ts) — the identity is the fence row as takes_list
+ * shows it, compared trimmed. Nothing else is folded.
  */
 function parseResolveExpectation(p: Record<string, unknown>): ExpectedTakeIdentity | undefined {
-  const has = (k: string) => p[k] !== undefined && p[k] !== null;
-  const hasClaim = has('expected_claim');
-  const hasHolder = has('expected_holder');
-  const sourceRaw = p.expected_source;
-  const hasSource = sourceRaw !== undefined && sourceRaw !== null && sourceRaw !== '';
-  if (!hasClaim && !hasHolder) {
-    if (hasSource) {
-      throw new OperationError(
-        'invalid_params',
-        'expected_source needs expected_claim and expected_holder (missing: expected_claim, expected_holder).',
-        'Pass expected_claim + expected_holder (+ expected_source when the row has one), or none of them.',
-      );
-    }
-    return undefined;
-  }
-  if (!hasClaim || !hasHolder) {
+  if (!EXPECTED_IDENTITY_PARAMS.some(k => p[k] !== undefined)) return undefined;
+  const missing = (['expected_claim', 'expected_holder'] as const).filter(k => p[k] === undefined || p[k] === null);
+  if (missing.length > 0) {
     throw new OperationError(
       'invalid_params',
-      `expected_claim and expected_holder form one expectation — pass both or neither (missing: ${hasClaim ? 'expected_holder' : 'expected_claim'}).`,
-      'Pass expected_claim + expected_holder (+ expected_source when the row has one), or none of them.',
+      `expected_claim and expected_holder form one expectation — pass both (missing: ${missing.join(', ')}).`,
+      EXPECTATION_HINT,
     );
   }
   const claim = p.expected_claim;
   const holder = p.expected_holder;
-  if (typeof claim !== 'string' || typeof holder !== 'string' || claim.length === 0 || holder.length === 0) {
-    throw new OperationError('invalid_params', 'expected_claim and expected_holder must be non-empty strings.');
+  const source = p.expected_source;
+  if (typeof claim !== 'string' || typeof holder !== 'string') {
+    throw new OperationError('invalid_params', 'expected_claim and expected_holder must be strings.', EXPECTATION_HINT);
   }
-  if (hasSource && typeof sourceRaw !== 'string') {
-    throw new OperationError('invalid_params', 'expected_source must be a string.');
+  if (source !== undefined && source !== null && typeof source !== 'string') {
+    throw new OperationError('invalid_params', 'expected_source must be a string.', EXPECTATION_HINT);
   }
-  return { claim, holder, source: hasSource ? (sourceRaw as string) : null };
+  const c = claim.trim();
+  const h = holder.trim();
+  if (c.length === 0 || h.length === 0) {
+    throw new OperationError(
+      'invalid_params',
+      `expected_claim and expected_holder must be non-empty (blank: ${[c ? '' : 'expected_claim', h ? '' : 'expected_holder'].filter(Boolean).join(', ')}) — an empty expectation cannot pin a row.`,
+      EXPECTATION_HINT,
+    );
+  }
+  const s = typeof source === 'string' ? source.trim() : '';
+  return { claim: c, holder: h, source: s.length > 0 ? s : null };
 }
 
 const takes_resolve: Operation = {
@@ -576,8 +584,10 @@ const takes_resolve: Operation = {
     'ignored) so agent resolutions stay segregable from owner ground truth; the target row ' +
     'must be in the caller\'s holder allow-list. Markdown-canonical. ' +
     'Optional expected_claim + expected_holder (+ expected_source) pin WHICH call you mean: ' +
-    'claim and holder must be passed together; expected_source omitted/empty means the row ' +
-    'has NO source. The row is resolved only if it still holds exactly that ' +
+    'the row identity as takes_list shows it, compared with surrounding whitespace trimmed. ' +
+    'Passing any expected_* key turns the check on; claim and holder are then required and ' +
+    'non-empty (empty → invalid_params, nothing written); expected_source omitted/empty means ' +
+    'the row has NO source. The row is resolved only if it still holds that ' +
     'claim/holder/source, checked under the page lock; otherwise error code ' +
     '"row_identity_mismatch" (detail "row_identity_mismatch", message "Row #N on <slug> no ' +
     'longer holds the expected take (<fields> differ) — nothing was written.") and nothing ' +
@@ -590,9 +600,9 @@ const takes_resolve: Operation = {
     value: { type: 'number', required: false, description: 'Measured value, when the claim was quantitative.' },
     unit: { type: 'string', required: false, description: 'Unit for value (usd | pct | count | ...).' },
     resolved_by: { type: 'string', required: false, description: 'Resolver identity. Remote callers: SERVER-STAMPED mcp:<client>, client value ignored. Local default: the configured owner holder.' },
-    expected_claim: { type: 'string', required: false, description: 'Expected claim text at row_num (exact, as takes_list shows it). Must be passed together with expected_holder.' },
-    expected_holder: { type: 'string', required: false, description: 'Expected holder at row_num (exact). Must be passed together with expected_claim.' },
-    expected_source: { type: 'string', required: false, description: 'Expected source at row_num (exact). Omitted or "" = the row has NO source (a row that has one then mismatches). Only valid with expected_claim + expected_holder.' },
+    expected_claim: { type: 'string', required: false, presenceSignificant: true, description: 'Expected claim at row_num, as takes_list shows it (compared trimmed). Must be non-empty and passed together with expected_holder.' },
+    expected_holder: { type: 'string', required: false, presenceSignificant: true, description: 'Expected holder at row_num, as takes_list shows it (compared trimmed). Must be non-empty and passed together with expected_claim.' },
+    expected_source: { type: 'string', required: false, presenceSignificant: true, description: 'Expected source at row_num, as takes_list shows it (compared trimmed). Omitted or "" = the row has NO source (a row that has one then mismatches). Only valid with expected_claim + expected_holder.' },
   },
   scope: 'write',
   mutating: true,

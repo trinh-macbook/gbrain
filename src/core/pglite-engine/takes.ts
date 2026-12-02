@@ -18,7 +18,8 @@ import type { BatchAuditSite } from '../retry.ts';
 import type { SqlValue } from '../sql-query.ts';
 import { deriveResolutionTuple, finalizeScorecard } from '../takes-resolution.ts';
 import { normalizeWeightForStorage } from '../takes-fence.ts';
-import { buildTakeRows, sanitizeForJsonb } from '../batch-rows.ts';
+import { buildTakeRows } from '../batch-rows.ts';
+import { IDENTITY_TRIM_CHARS, identityMismatchError, mirrorIdentityValues } from '../takes-identity.ts';
 import { staleTakeRowToRow, takeRowToTake, takeHitRowToHit } from '../utils.ts';
 import { privatePagesFilterFragment } from '../search/private-visibility.ts';
 
@@ -59,16 +60,6 @@ const TAKES_ON_CONFLICT_UPDATE = `ON CONFLICT (page_id, row_num) DO UPDATE SET
          active        = EXCLUDED.active,
          updated_at    = now()`;
 const TAKES_ON_CONFLICT_IGNORE = `ON CONFLICT (page_id, row_num) DO NOTHING`;
-
-/** Identity compare values as the batch writer would have stored them. */
-function storedIdentity(expected: TakeRowIdentity): { claim: string; holder: string; source: string } {
-  return {
-    claim: sanitizeForJsonb(expected.claim),
-    holder: expected.holder,
-    // null and '' both mean "no source cell"; compared as COALESCE(source, '').
-    source: expected.source == null ? '' : sanitizeForJsonb(expected.source),
-  };
-}
 
 export async function addTakesBatch(deps: PgliteTakesDeps, rowsIn: TakeBatchInput[], opts?: TakesBatchOpts): Promise<number> {
     if (rowsIn.length === 0) return 0;
@@ -596,13 +587,16 @@ export async function resolveTake(deps: PgliteTakesDeps, pageId: number, rowNum:
  * Identity-checked resolve: ONE atomic conditional UPDATE (no read-then-write
  * window). Lands only when the row is unresolved AND still holds the expected
  * claim/holder/source; zero rows → classify with a read (nothing written).
+ * Identity rule (trim, btrim'd columns, fail closed on values storage
+ * sanitization would change): src/core/takes-identity.ts.
  */
 async function resolveTakeExpected(
   deps: PgliteTakesDeps, pageId: number, rowNum: number,
   resolution: TakeResolution, expected: TakeRowIdentity,
 ): Promise<void> {
     const { quality, outcome } = deriveResolutionTuple(resolution);
-    const exp = storedIdentity(expected);
+    const exp = mirrorIdentityValues(expected);
+    if (!exp) throw identityMismatchError(pageId, rowNum);
     const updated = await deps.db.query(
       `UPDATE takes SET
          resolved_at      = now(),
@@ -615,9 +609,9 @@ async function resolveTakeExpected(
          updated_at       = now()
        WHERE page_id = $1 AND row_num = $2
          AND resolved_at IS NULL
-         AND claim = $9::text
-         AND holder = $10::text
-         AND COALESCE(source, '') = $11::text
+         AND btrim(claim, $12::text) = $9::text
+         AND btrim(holder, $12::text) = $10::text
+         AND COALESCE(btrim(source, $12::text), '') = $11::text
        RETURNING 1`,
       [
         pageId, rowNum,
@@ -628,6 +622,7 @@ async function resolveTakeExpected(
         resolution.source ?? null,
         resolution.resolvedBy,
         exp.claim, exp.holder, exp.source,
+        IDENTITY_TRIM_CHARS,
       ]
     );
     if (updated.rows.length > 0) return;
@@ -642,7 +637,7 @@ async function resolveTakeExpected(
     if (row.resolved_at) {
       throw new GBrainError('TAKE_ALREADY_RESOLVED', `take ${pageId}#${rowNum} already resolved`, 'resolution is immutable; add a new take to record a new outcome');
     }
-    throw new GBrainError('TAKE_ROW_IDENTITY_MISMATCH', `take ${pageId}#${rowNum} does not hold the expected claim/holder/source; nothing was resolved`, 're-read the row and retry with its current identity');
+    throw identityMismatchError(pageId, rowNum);
   }
 
   /**

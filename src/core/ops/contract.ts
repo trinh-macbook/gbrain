@@ -126,6 +126,14 @@ export interface ParamDef {
   default?: unknown;
   enum?: string[];
   items?: ParamDef;
+  /**
+   * Optional params only. MCP dispatch normally turns `null` / `''` on an
+   * optional param into "not provided" (normalizeOptionalParams); with this
+   * set the value is kept, so the handler can tell "passed empty" from "not
+   * passed" — for params whose mere presence changes semantics (a guard that
+   * an empty value must not silently switch off).
+   */
+  presenceSignificant?: boolean;
 }
 
 export interface Logger {

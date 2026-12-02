@@ -22,14 +22,14 @@ export interface TakeEmbeddingInput {
 /**
  * The identity of a take row — which call sits at (page_id, row_num). Used by
  * `TakeResolution.expected`: when set, `resolveTake` is ONE atomic conditional
- * UPDATE (`… WHERE page_id AND row_num AND resolved_at IS NULL AND claim AND
- * holder AND COALESCE(source,'') = …`, all values bound). Zero rows updated →
- * classified by a follow-up read: no row → TAKE_ROW_NOT_FOUND; resolved →
- * TAKE_ALREADY_RESOLVED; otherwise TAKE_ROW_IDENTITY_MISMATCH. Nothing is
- * written on any of those. `source` null and '' are equivalent ("no source
- * cell": the fence parser maps an empty cell to undefined while some writers
- * store ''). claim/source are compared after the same NUL/lone-surrogate
- * sanitization the batch writer applies on insert.
+ * UPDATE (`… WHERE page_id AND row_num AND resolved_at IS NULL AND
+ * btrim(claim) AND btrim(holder) AND COALESCE(btrim(source),'') = …`, all
+ * values bound). Zero rows updated → classified by a follow-up read: no row →
+ * TAKE_ROW_NOT_FOUND; resolved → TAKE_ALREADY_RESOLVED; otherwise
+ * TAKE_ROW_IDENTITY_MISMATCH. Nothing is written on any of those. The identity
+ * rule is the fence parser's (src/core/takes-identity.ts): values compared
+ * trimmed; `source` null and '' both mean "no source cell"; an expectation
+ * that storage sanitization would change fails closed (MISMATCH).
  */
 export interface TakeRowIdentity {
   claim: string;
