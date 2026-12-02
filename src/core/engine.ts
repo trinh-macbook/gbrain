@@ -1800,7 +1800,7 @@ export interface BrainEngine {
    * Weight outside [0, 1] is clamped server-side and surfaces a stderr
    * warning per call (`TAKES_WEIGHT_CLAMPED`). Invalid `kind` values
    * fail the whole batch via the CHECK constraint — caller is responsible
-   * for parser validation upstream. `opts.onConflict: 'ignore'`: see TakesBatchOpts.
+   * for parser validation upstream. `opts.onConflict` / `opts.expected`: see TakesBatchOpts.
    */
   addTakesBatch(rows: TakeBatchInput[], opts?: TakesBatchOpts): Promise<number>;
 

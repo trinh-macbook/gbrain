@@ -60,12 +60,86 @@ const TAKES_ON_CONFLICT_UPDATE = `ON CONFLICT (page_id, row_num) DO UPDATE SET
          active        = EXCLUDED.active,
          updated_at    = now()`;
 const TAKES_ON_CONFLICT_IGNORE = `ON CONFLICT (page_id, row_num) DO NOTHING`;
+/**
+ * addTakesBatch with `opts.expected` (TakesBatchOpts): insert-if-absent, else
+ * update base columns ONLY when the existing row holds the expected identity
+ * ($1 trim set, $2 claim, $3 holder, $4 source — the takes-identity.ts rule)
+ * and differs from the input. Fixed SQL text; every value is bound.
+ */
+const TAKES_UPSERT_EXPECTED_SQL = `INSERT INTO takes (page_id, row_num, claim, kind, holder, weight, since_date, until_date, source, superseded_by, active)
+       SELECT v.page_id, v.row_num, v.claim, v.kind, v.holder, v.weight,
+              v.since_date, v.until_date, v.source, v.superseded_by, v.active
+       FROM jsonb_to_recordset(($5::jsonb)->'rows') AS v(
+         page_id int, row_num int, claim text, kind text, holder text, weight real,
+         since_date text, until_date text, source text, superseded_by int, active boolean
+       )
+       ON CONFLICT (page_id, row_num) DO UPDATE SET
+         claim         = EXCLUDED.claim,
+         kind          = EXCLUDED.kind,
+         holder        = EXCLUDED.holder,
+         weight        = EXCLUDED.weight,
+         since_date    = EXCLUDED.since_date,
+         until_date    = EXCLUDED.until_date,
+         source        = EXCLUDED.source,
+         superseded_by = COALESCE(EXCLUDED.superseded_by, CASE WHEN EXCLUDED.active THEN NULL ELSE takes.superseded_by END),
+         active        = EXCLUDED.active,
+         updated_at    = now()
+       WHERE btrim(takes.claim, $1::text) = $2::text
+         AND btrim(takes.holder, $1::text) = $3::text
+         AND COALESCE(btrim(takes.source, $1::text), '') = $4::text
+         AND (takes.claim, takes.kind, takes.holder, takes.weight, takes.since_date,
+              takes.until_date, takes.source, takes.active, takes.superseded_by)
+             IS DISTINCT FROM
+             (EXCLUDED.claim, EXCLUDED.kind, EXCLUDED.holder, EXCLUDED.weight, EXCLUDED.since_date,
+              EXCLUDED.until_date, EXCLUDED.source, EXCLUDED.active,
+              COALESCE(EXCLUDED.superseded_by, CASE WHEN EXCLUDED.active THEN NULL ELSE takes.superseded_by END))
+       RETURNING 1`;
 
 export async function addTakesBatch(deps: PgliteTakesDeps, rowsIn: TakeBatchInput[], opts?: TakesBatchOpts): Promise<number> {
     if (rowsIn.length === 0) return 0;
     // v0.42.26: wrap in batchRetry to match links/timeline (takes was the only
     // batch primitive without retry resilience).
-    return deps.batchRetry(opts?.auditSite ?? 'addTakesBatch', opts?.signal, () => _addTakesBatchOnce(deps, rowsIn, opts?.onConflict ?? 'update'), rowsIn.length);
+    return deps.batchRetry(opts?.auditSite ?? 'addTakesBatch', opts?.signal, () => (opts?.expected
+      ? _upsertTakeExpectedOnce(deps, rowsIn, opts.onConflict, opts.expected)
+      : _addTakesBatchOnce(deps, rowsIn, opts?.onConflict ?? 'update')), rowsIn.length);
+  }
+
+/**
+ * Identity-guarded single-row upsert (TakesBatchOpts.expected): ONE atomic
+ * statement, then — only when it wrote nothing — a read that classifies the
+ * zero: the row holds another identity → TAKE_ROW_IDENTITY_MISMATCH; the row
+ * vanished after the conflict → TAKE_ROW_NOT_FOUND; else 0 (already equal).
+ */
+async function _upsertTakeExpectedOnce(
+  deps: PgliteTakesDeps, rowsIn: TakeBatchInput[], onConflict: 'update' | 'ignore' | undefined, expected: TakeRowIdentity,
+): Promise<number> {
+    if (rowsIn.length !== 1 || (onConflict ?? 'update') !== 'update') {
+      throw new GBrainError('TAKES_BATCH_EXPECTED_INVALID', 'addTakesBatch with `expected` takes exactly one row in the update conflict mode', 'pass one row and omit onConflict');
+    }
+    const input = rowsIn[0];
+    const exp = mirrorIdentityValues(expected);
+    if (!exp) throw identityMismatchError(input.page_id, input.row_num);
+    const { rows, weightClamped } = buildTakeRows(rowsIn);
+    if (weightClamped > 0) {
+      process.stderr.write(`[takes] TAKES_WEIGHT_CLAMPED: ${weightClamped} row(s) had weight outside [0,1]; clamped\n`);
+    }
+    const result = await deps.executeRawJsonb(
+      TAKES_UPSERT_EXPECTED_SQL,
+      [IDENTITY_TRIM_CHARS, exp.claim, exp.holder, exp.source],
+      [{ rows }],
+    );
+    if (result.length > 0) return 1;
+    const res = await deps.db.query(
+      `SELECT (btrim(claim, $3::text) = $4::text
+               AND btrim(holder, $3::text) = $5::text
+               AND COALESCE(btrim(source, $3::text), '') = $6::text) AS same
+         FROM takes WHERE page_id = $1 AND row_num = $2`,
+      [input.page_id, input.row_num, IDENTITY_TRIM_CHARS, exp.claim, exp.holder, exp.source],
+    );
+    const probed = res.rows[0] as { same?: boolean } | undefined;
+    if (!probed) throw new GBrainError('TAKE_ROW_NOT_FOUND', `take not found at page_id=${input.page_id} row=${input.row_num}`, 'retry the repair');
+    if (!probed.same) throw identityMismatchError(input.page_id, input.row_num);
+    return 0;
   }
 
 async function _addTakesBatchOnce(deps: PgliteTakesDeps, rowsIn: TakeBatchInput[], onConflict: 'update' | 'ignore'): Promise<number> {

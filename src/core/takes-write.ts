@@ -31,6 +31,8 @@
  * expected row identity is compared against the fence row under the lock
  * before any write ('row_identity_mismatch'), and its mirror resolve is an
  * identity-checked conditional UPDATE with an insert-if-absent self-heal.
+ * repairTakeMirrorOnPage re-mirrors an EXISTING fence row (no markdown write)
+ * under the same lock, guarded by the same expected identity.
  *
  * Holder fence (remote callers): callers pass `allowList` (null/undefined =
  * trusted local, unfenced; [] = deny-all). Row-level checks look up the
@@ -44,6 +46,7 @@ import { readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { BrainEngine, TakeBatchInput, TakeKind, TakeRowIdentity } from './engine.ts';
 import {
+  normalizeWeightForStorage,
   parseTakesFence,
   renderTakesFence,
   upsertTakeRow,
@@ -69,7 +72,9 @@ export type TakesWriteErrorCode =
   | 'mirror_unavailable'  // sync.repo_path unset, page file absent, or write target escapes the source root
   | 'page_locked'         // lock contention within the timeout (retryable)
   | 'fence_unparsed'      // the page's fence has parser-skipped rows a whole-fence re-render would delete
-  | 'row_identity_mismatch' // resolve with an expectation: the row no longer holds the expected call
+  | 'row_identity_mismatch' // resolve/repair with an expectation: the fence row no longer holds the expected call
+  | 'mirror_conflict'     // repair: the DB mirror row holds another call or another answer — nothing written
+  | 'mirror_failed'       // repair: the DB mirror write or its read-back failed (message never empty)
   | 'invalid_input';      // free-text field carries control chars, fence markers, or out-of-range values
 
 export class TakesWriteError extends Error {
@@ -107,9 +112,17 @@ export interface TakesWriteTarget {
  */
 export interface TakeMirror { written: true; path: string; mirror_warning?: string }
 
-/** DB-mirror failures are non-fatal (md is canonical) — stringify for the warning. */
+/**
+ * DB-mirror failures are non-fatal (md is canonical) — stringify for the
+ * warning. Never empty: callers test the warning's truthiness, so an error
+ * with an empty message (e.g. a trigger's `RAISE EXCEPTION USING MESSAGE = ''`)
+ * must not read as a clean mirror write.
+ */
 function mirrorErrorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg.trim().length > 0) return msg;
+  const code = (err as { code?: unknown } | null)?.code;
+  return `DB mirror write failed with an empty error message${typeof code === 'string' && code ? ` (code ${code})` : ''}`;
 }
 
 /**
@@ -872,5 +885,200 @@ export async function resolveTakeOnPage(
       }
     }
     return { rowNum, quality: input.quality, mirror: { written: true, path, ...(mirrorWarning ? { mirror_warning: mirrorWarning } : {}) } };
+  });
+}
+
+// ─── Identity-guarded DB mirror repair ─────────────────────────────────────
+
+/** Outcome of repairTakeMirrorOnPage (every field is read back under the lock). */
+export interface TakeMirrorRepairResult {
+  rowNum: number;
+  /** The canonical page file the row was read from. */
+  path: string;
+  /** 'written' when this call changed the mirror row, 'already' when it already matched. */
+  mirror: 'written' | 'already';
+  /** Base columns: 'written' = inserted (row was absent) or updated (same identity, stale columns). */
+  base: 'written' | 'unchanged';
+  /**
+   * 'none': canonical row unresolved, mirror unresolved.
+   * 'written': canonical row resolved; this call wrote that resolution to the mirror.
+   * 'already': both resolved with the same quality.
+   * 'mirror_only': canonical row unresolved but the mirror row is resolved
+   *   (a DB-only resolve); resolutions are immutable, so it is reported, not erased.
+   */
+  resolution: 'none' | 'written' | 'already' | 'mirror_only';
+}
+
+interface MirrorRowState {
+  claim: string; kind: string; holder: string; weight: number | string;
+  since_date: string | null; until_date: string | null; source: string | null;
+  active: boolean; resolved_at: unknown; resolved_quality: string | null;
+}
+
+async function readMirrorRow(engine: BrainEngine, pageId: number, rowNum: number): Promise<MirrorRowState | undefined> {
+  const rows = await engine.executeRaw<MirrorRowState>(
+    `SELECT claim, kind, holder, weight, since_date, until_date, source, active, resolved_at, resolved_quality
+       FROM takes WHERE page_id = $1 AND row_num = $2`,
+    [pageId, rowNum],
+  );
+  return rows[0];
+}
+
+/** Engine refusal codes arrive as GBrainError.problem (also the message prefix). */
+function engineCode(err: unknown): string | undefined {
+  const problem = (err as { problem?: unknown } | null)?.problem;
+  return typeof problem === 'string' ? problem : undefined;
+}
+
+function mirrorFailed(err: unknown, rowNum: number, slug: string): TakesWriteError {
+  return new TakesWriteError(
+    'mirror_failed',
+    `DB mirror repair of row #${rowNum} on ${slug} failed: ${mirrorErrorMessage(err)}`,
+    'retryable',
+  );
+}
+
+function mirrorConflict(rowNum: number, slug: string, hint: 'mirror_holds_other_row' | 'mirror_resolution_differs'): TakesWriteError {
+  return new TakesWriteError(
+    'mirror_conflict',
+    hint === 'mirror_holds_other_row'
+      ? `The DB mirror row #${rowNum} on ${slug} holds a different take — nothing was written.`
+      : `The DB mirror row #${rowNum} on ${slug} holds a different resolution — nothing was written.`,
+    hint,
+  );
+}
+
+/** The quality the engine stores for the fence row's resolution (deriveResolutionTuple's rule). */
+function canonicalQuality(row: ParsedTake): string | null {
+  if (row.resolvedQuality !== undefined) return row.resolvedQuality;
+  return row.resolvedOutcome === true ? 'correct' : row.resolvedOutcome === false ? 'incorrect' : null;
+}
+
+/** Whether the mirror row now holds exactly the canonical fence row (base columns + identity). */
+function mirrorHoldsRow(db: MirrorRowState, row: ParsedTake): boolean {
+  const weight = Number(db.weight);
+  return db.claim === row.claim
+    && db.kind === row.kind
+    && db.holder === row.holder
+    && (db.source ?? null) === (row.source ?? null)
+    && (db.since_date ?? null) === (row.sinceDate ?? null)
+    && (db.until_date ?? null) === (row.untilDate ?? null)
+    && db.active === row.active
+    && Number.isFinite(weight)
+    && Math.abs(weight - normalizeWeightForStorage(row.weight).weight) < 1e-6;
+}
+
+/**
+ * Identity-guarded DB mirror repair for an EXISTING canonical fence row. For a
+ * caller (e.g. a bridge draining a `mirror_warning`) that must make the DB
+ * mirror reflect a row markdown already holds, without ever writing a stale or
+ * different call.
+ *
+ * Everything runs under the SAME page lock every takes writer here holds
+ * (add/update/supersede/resolve), so no native fence writer can re-point the
+ * row between the read, the writes and the read-back:
+ *   1. read the fence row at `rowNum` (missing or holder-fenced → row_not_found;
+ *      a fence with parser-skipped rows → fence_unparsed); its claim/holder/
+ *      source must equal `expected` (the resolve rule: trimmed exact equality,
+ *      source null/'' = no source) → else row_identity_mismatch. No DB write.
+ *   2. base columns: one atomic engine statement (addTakesBatch + expected):
+ *      insert if absent; else update only when the mirror row holds the same
+ *      identity. A mirror row holding another identity → mirror_conflict
+ *      (hint mirror_holds_other_row), nothing written.
+ *   3. resolution: when the fence row is resolved and the mirror is not, the
+ *      identity-checked engine.resolveTake writes the canonical answer. A mirror
+ *      row resolved with another quality → mirror_conflict (hint
+ *      mirror_resolution_differs), nothing written.
+ *   4. read the mirror row back; it must hold the canonical row (and its
+ *      quality when resolved) or the call throws mirror_failed.
+ * Any engine error → mirror_failed with a non-empty message. Never writes
+ * markdown. Not exposed as an op.
+ */
+export async function repairTakeMirrorOnPage(
+  target: TakesWriteTarget,
+  rowNum: number,
+  expected: ExpectedTakeIdentity,
+): Promise<TakeMirrorRepairResult> {
+  const exp = normalizeExpectation(expected);
+  if (!exp) {
+    throw new TakesWriteError('invalid_input', 'repairTakeMirrorOnPage needs the expected row identity (claim, holder, source).');
+  }
+  return withTakesLock(target, async () => {
+    const pageId = await getPageId(target.engine, target.slug, target.sourceId);
+    const { path } = await resolveTakesFilePath(
+      target.engine, target.brainDir, target.slug, target.sourceId,
+    );
+    const parsed = parseTakesFence(readPageBody(path));
+    assertFenceRoundTrips(parsed); // a duplicated/skipped row makes "the row at rowNum" ambiguous
+    const row = findFenceRow(parsed.takes, rowNum, target.allowList, target.slug);
+    const diffs = identityMismatches(row, exp);
+    if (diffs.length > 0) {
+      throw new TakesWriteError(
+        'row_identity_mismatch',
+        `Row #${rowNum} on ${target.slug} no longer holds the expected take (${diffs.join(', ')} differ) — nothing was written.`,
+        'Re-read the page\'s takes and retry against the row that holds the intended call.',
+      );
+    }
+    const identity: TakeRowIdentity = { claim: row.claim, holder: row.holder, source: row.source ?? null };
+
+    let base: TakeMirrorRepairResult['base'];
+    try {
+      const n = await target.engine.addTakesBatch([toBatchInput(pageId, row)], { expected: identity });
+      base = n > 0 ? 'written' : 'unchanged';
+    } catch (err) {
+      if (engineCode(err) === 'TAKE_ROW_IDENTITY_MISMATCH') throw mirrorConflict(rowNum, target.slug, 'mirror_holds_other_row');
+      throw mirrorFailed(err, rowNum, target.slug);
+    }
+
+    let resolution: TakeMirrorRepairResult['resolution'];
+    let db: MirrorRowState | undefined;
+    try {
+      db = await readMirrorRow(target.engine, pageId, rowNum);
+    } catch (err) {
+      throw mirrorFailed(err, rowNum, target.slug);
+    }
+    if (!db) throw mirrorFailed(new Error('the mirror row is absent after the write'), rowNum, target.slug);
+    const canonicalResolved = !!row.resolvedAt;
+    if (!canonicalResolved) {
+      resolution = db.resolved_at ? 'mirror_only' : 'none';
+    } else if (db.resolved_at) {
+      if (db.resolved_quality !== canonicalQuality(row)) throw mirrorConflict(rowNum, target.slug, 'mirror_resolution_differs');
+      resolution = 'already';
+    } else {
+      try {
+        await target.engine.resolveTake(pageId, rowNum, {
+          quality: row.resolvedQuality,
+          outcome: row.resolvedOutcome,
+          value: row.resolvedValue,
+          unit: row.resolvedUnit,
+          source: row.resolvedEvidence,
+          // A hand-written fence row may lack the resolver cell; the column is
+          // nullable and postgres.js refuses an undefined bind, so pass null.
+          resolvedBy: row.resolvedBy ?? (null as unknown as string),
+          expected: identity,
+        });
+      } catch (err) {
+        if (engineCode(err) === 'TAKE_ROW_IDENTITY_MISMATCH') throw mirrorConflict(rowNum, target.slug, 'mirror_holds_other_row');
+        throw mirrorFailed(err, rowNum, target.slug);
+      }
+      resolution = 'written';
+    }
+
+    // Read-back, still under the lock: report only what the mirror now holds.
+    let after: MirrorRowState | undefined;
+    try {
+      after = await readMirrorRow(target.engine, pageId, rowNum);
+    } catch (err) {
+      throw mirrorFailed(err, rowNum, target.slug);
+    }
+    const confirmed = !!after && mirrorHoldsRow(after, row)
+      && (canonicalResolved
+        ? !!after.resolved_at && after.resolved_quality === canonicalQuality(row)
+        : (resolution === 'mirror_only') === !!after.resolved_at);
+    if (!confirmed) {
+      throw mirrorFailed(new Error('the read-back does not hold the canonical row'), rowNum, target.slug);
+    }
+    const mirror = base === 'written' || resolution === 'written' ? 'written' : 'already';
+    return { rowNum, path, mirror, base, resolution };
   });
 }
