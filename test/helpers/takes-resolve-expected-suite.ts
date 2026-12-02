@@ -19,6 +19,10 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import type { BrainEngine, TakeBatchInput } from '../../src/core/engine.ts';
 import { dispatchToolCall } from '../../src/mcp/dispatch.ts';
+import { normalizeOptionalParams } from '../../src/mcp/validate-params.ts';
+import { handleToolCall } from '../../src/mcp/server.ts';
+import { operationsByName } from '../../src/core/operations.ts';
+import { IDENTITY_TRIM_CHARS } from '../../src/core/takes-identity.ts';
 import { renderTakesFence, parseTakesFence, type ParsedTake } from '../../src/core/takes-fence.ts';
 import { resolveTakeOnPage, TakesWriteError } from '../../src/core/takes-write.ts';
 
@@ -452,8 +456,8 @@ export function registerResolveExpectedSuite(label: string, getEngine: () => Bra
           expect(res.error).toBe('invalid_params');
           expect(res.message).toContain('missing');
         }
-        // '' on an optional param is normalized to absent by dispatch, so an
-        // empty expected_claim leaves holder alone → refused as partial.
+        // expected_* are presenceSignificant: dispatch keeps the '' so the op
+        // sees an explicitly empty claim and refuses it.
         const empty = parsed(await dispatchToolCall(engine(), 'takes_resolve', {
           slug, row_num: 1, quality: 'correct', expected_claim: '', expected_holder: 'world',
         }, LOCAL));
@@ -529,6 +533,215 @@ export function registerResolveExpectedSuite(label: string, getEngine: () => Bra
           expect(err).toBeInstanceOf(TakesWriteError);
           expect((err as TakesWriteError).code).toBe('row_identity_mismatch');
           expect((err as Error).message).not.toContain('Secret-ish');
+        }
+      });
+    });
+
+    // ------------------------------------------------- review round 1 (F1–F3)
+    describe('F1: an empty expectation never disables the guard', () => {
+      test('dispatch normalization keeps "" / null on expected_* (and still drops them elsewhere)', () => {
+        const op = operationsByName.takes_resolve;
+        const out = normalizeOptionalParams(op, {
+          slug: 's', row_num: 1, quality: 'correct', evidence: '', unit: null,
+          expected_claim: '', expected_holder: null, expected_source: '',
+        });
+        expect('evidence' in out).toBe(false);
+        expect('unit' in out).toBe(false);
+        expect(out.expected_claim).toBe('');
+        expect(out.expected_holder).toBeNull();
+        expect(out.expected_source).toBe('');
+      });
+
+      test('through MCP dispatch: every empty/blank/null expectation shape → invalid_params; md + mirror untouched', async () => {
+        const slug = await seedPage([{ claim: 'Guarded call', source: 'memo' }]);
+        const md = readMd(slug);
+        const db = await dbRow(slug, 1);
+        for (const shape of [
+          { expected_claim: '', expected_holder: '', expected_source: '' },
+          { expected_claim: '', expected_holder: '' },
+          { expected_claim: null, expected_holder: null },
+          { expected_claim: null, expected_holder: null, expected_source: null },
+          { expected_source: '' },
+          { expected_source: null },
+          { expected_claim: '   ', expected_holder: 'world' },
+          { expected_claim: 'Guarded call', expected_holder: ' \t ' },
+          { expected_claim: 'Guarded call', expected_holder: '' },
+        ]) {
+          const res = await dispatchToolCall(engine(), 'takes_resolve', { slug, row_num: 1, quality: 'correct', ...shape }, LOCAL);
+          expect(res.isError).toBe(true);
+          expect(parsed(res).error).toBe('invalid_params');
+        }
+        expect(readMd(slug)).toBe(md);
+        expect(await dbRow(slug, 1)).toEqual(db);
+        expect(parseTakesFence(readMd(slug)).takes[0].resolvedAt).toBeUndefined();
+      });
+
+      test('direct in-process handler call (no dispatch normalization) refuses the same empty expectation', async () => {
+        const slug = await seedPage([{ claim: 'Guarded call' }]);
+        const md = readMd(slug);
+        await expect(handleToolCall(engine(), 'takes_resolve', {
+          slug, row_num: 1, quality: 'correct', expected_claim: '', expected_holder: '', expected_source: '',
+        }, { sourceId: 'default' })).rejects.toThrow(/non-empty/);
+        expect(readMd(slug)).toBe(md);
+        expect((await dbRow(slug, 1)).resolved_at).toBeNull();
+      });
+
+      test('expected_source null / "" with a valid claim + holder still means "no source cell"', async () => {
+        for (const src of [null, '', '  ']) {
+          const slug = await seedPage([{ claim: 'Bare call' }]);
+          const res = parsed(await dispatchToolCall(engine(), 'takes_resolve', {
+            slug, row_num: 1, quality: 'correct', expected_claim: 'Bare call', expected_holder: 'world', expected_source: src,
+          }, LOCAL));
+          expect(res.error).toBeUndefined();
+          expect(res.mirror_warning).toBeUndefined();
+          expect((await dbRow(slug, 1)).resolved_quality).toBe('correct');
+        }
+      });
+
+      test('core: a blank expectation is refused before any lock or write', async () => {
+        const slug = await seedPage([{ claim: 'Guarded call' }]);
+        const md = readMd(slug);
+        await expect(resolveTakeOnPage(
+          { engine: engine(), slug, brainDir: repo, sourceId: 'default', allowList: null },
+          1,
+          { quality: 'correct', resolvedBy: 'world', expected: { claim: '  ', holder: 'world', source: null } },
+        )).rejects.toThrow(TakesWriteError);
+        expect(readMd(slug)).toBe(md);
+      });
+    });
+
+    describe('F2: storage sanitization never makes a different mirror identity match', () => {
+      const collisions = [
+        { what: 'claim NUL', stored: { claim: 'AB', source: 'memo' }, expected: { claim: 'A\u0000B', source: 'memo' } },
+        { what: 'claim lone surrogate', stored: { claim: 'Grade \uD800', source: 'memo' }, expected: { claim: 'Grade \uD800', source: 'memo' } },
+        { what: 'source NUL', stored: { claim: 'Same call', source: 'memo' }, expected: { claim: 'Same call', source: 'me\u0000mo' } },
+        { what: 'source lone surrogate', stored: { claim: 'Same call', source: 'memo \uDC00' }, expected: { claim: 'Same call', source: 'memo \uDC00' } },
+      ];
+
+      for (const c of collisions) {
+        test(`engine.resolveTake (${c.what}) → TAKE_ROW_IDENTITY_MISMATCH, row untouched`, async () => {
+          // addTakesBatch sanitizes on insert, so the stored row is the
+          // many-to-one image of the expectation.
+          const slug = await seedPage([c.stored]);
+          const pid = await pageIdOf(slug);
+          const before = await dbRow(slug, 1);
+          await expect(engine().resolveTake(pid, 1, {
+            quality: 'correct', resolvedBy: 'world',
+            expected: { claim: c.expected.claim, holder: 'world', source: c.expected.source },
+          })).rejects.toThrow('TAKE_ROW_IDENTITY_MISMATCH');
+          expect(await dbRow(slug, 1)).toEqual(before);
+        });
+      }
+
+      test('engine: holder carrying NUL → TAKE_ROW_IDENTITY_MISMATCH, no query error', async () => {
+        const slug = await seedPage([{ claim: 'Holder call' }]);
+        const pid = await pageIdOf(slug);
+        await expect(engine().resolveTake(pid, 1, {
+          quality: 'correct', resolvedBy: 'world', expected: { claim: 'Holder call', holder: 'wor\u0000ld', source: null },
+        })).rejects.toThrow('TAKE_ROW_IDENTITY_MISMATCH');
+        expect((await dbRow(slug, 1)).resolved_at).toBeNull();
+      });
+
+      for (const field of ['claim', 'source'] as const) {
+        test(`md path: fence ${field} carries NUL, mirror holds the sanitized image → md resolved, mirror untouched, mirror_warning`, async () => {
+          const raw = field === 'claim'
+            ? { claim: 'Fund-b \u0000backs acme-example', source: 'memo' }
+            : { claim: 'Fund-b backs acme-example', source: 'me\u0000mo' };
+          const slug = await seedPage([raw]); // md keeps the NUL; addTakesBatch stores it stripped
+          const fenceRow = parseTakesFence(readMd(slug)).takes[0];
+          expect(fenceRow[field]).toBe(raw[field]);
+          const before = await dbRow(slug, 1);
+          expect(before[field]).toBe(raw[field].replace('\u0000', ''));
+          const res = parsed(await dispatchToolCall(engine(), 'takes_resolve', {
+            slug, row_num: 1, quality: 'correct',
+            expected_claim: raw.claim, expected_holder: 'world', expected_source: raw.source,
+          }, LOCAL));
+          expect(res.error).toBeUndefined();
+          expect(res.mirror_warning).toContain('TAKE_ROW_IDENTITY_MISMATCH');
+          expect(parseTakesFence(readMd(slug)).takes[0].resolvedQuality).toBe('correct');
+          expect(await dbRow(slug, 1)).toEqual(before);
+        });
+      }
+    });
+
+    describe('F3: one identity rule — the parsed fence row, compared trimmed', () => {
+      test('takes_add (padded claim) → takes_list → guarded takes_resolve: md + mirror resolved, no warning', async () => {
+        const slug = await seedPage([{ claim: 'Seed row' }]);
+        const added = parsed(await dispatchToolCall(engine(), 'takes_add', {
+          slug, claim: '  Padded claim  ', kind: 'bet', holder: 'world', source: '  padded memo ',
+        }, LOCAL));
+        expect(added.error).toBeUndefined();
+        const rowNum = Number(added.row_num);
+        const list = parsed(await dispatchToolCall(engine(), 'takes_list', { page_slug: slug }, LOCAL));
+        const row = (list as Array<{ row_num: number; claim: string; holder: string; source: string | null }>)
+          .find(r => r.row_num === rowNum)!;
+        // The canonical fence row is trimmed, whatever the mirror shows.
+        const fenceRow = parseTakesFence(readMd(slug)).takes.find(t => t.rowNum === rowNum)!;
+        expect(fenceRow.claim).toBe('Padded claim');
+        expect(row.claim.trim()).toBe('Padded claim');
+        const res = parsed(await dispatchToolCall(engine(), 'takes_resolve', {
+          slug, row_num: rowNum, quality: 'correct',
+          expected_claim: row.claim, expected_holder: row.holder, expected_source: row.source ?? '',
+        }, LOCAL));
+        expect(res.error).toBeUndefined();
+        expect(res.mirror_warning).toBeUndefined();
+        expect(parseTakesFence(readMd(slug)).takes.find(t => t.rowNum === rowNum)!.resolvedQuality).toBe('correct');
+        expect((await dbRow(slug, rowNum)).resolved_quality).toBe('correct');
+      });
+
+      test('the trimmed expectation passes the md compare AND the padded mirror row (no warning)', async () => {
+        const slug = await seedPage([{ claim: 'Canonical call', source: 'memo' }]);
+        const pid = await pageIdOf(slug);
+        // Existing mirror row padded with every whitespace class JS trim strips.
+        await engine().executeRaw(
+          `UPDATE takes SET claim = $2, holder = $3, source = $4 WHERE page_id = $1 AND row_num = 1`,
+          [pid, '  Canonical call　', ' world ', '\tmemo﻿ '],
+        );
+        const res = parsed(await dispatchToolCall(engine(), 'takes_resolve', {
+          slug, row_num: 1, quality: 'partial', expected_claim: 'Canonical call', expected_holder: 'world', expected_source: 'memo',
+        }, LOCAL));
+        expect(res.error).toBeUndefined();
+        expect(res.mirror_warning).toBeUndefined();
+        expect((await dbRow(slug, 1)).resolved_quality).toBe('partial');
+      });
+
+      test('a padded expectation matches its unpadded fence row', async () => {
+        const slug = await seedPage([{ claim: 'Fund-c backs widget-co', source: 'memo' }]);
+        const res = parsed(await dispatchToolCall(engine(), 'takes_resolve', {
+          slug, row_num: 1, quality: 'correct',
+          expected_claim: '  Fund-c backs widget-co ', expected_holder: ' world', expected_source: 'memo  ',
+        }, LOCAL));
+        expect(res.error).toBeUndefined();
+        expect(res.mirror_warning).toBeUndefined();
+        expect((await dbRow(slug, 1)).resolved_quality).toBe('correct');
+      });
+
+      test('equality is not broadened beyond trim: inner whitespace and case still mismatch (md and mirror)', async () => {
+        const slug = await seedPage([{ claim: 'Canonical call', source: 'memo' }]);
+        const md = readMd(slug);
+        for (const claim of ['Canonical  call', 'canonical call']) {
+          const res = parsed(await dispatchToolCall(engine(), 'takes_resolve', {
+            slug, row_num: 1, quality: 'correct', expected_claim: claim, expected_holder: 'world', expected_source: 'memo',
+          }, LOCAL));
+          expect(res.error).toBe('row_identity_mismatch');
+        }
+        expect(readMd(slug)).toBe(md);
+        const pid = await pageIdOf(slug);
+        for (const claim of ['Canonical  call', 'canonical call']) {
+          await expect(engine().resolveTake(pid, 1, {
+            quality: 'correct', resolvedBy: 'world', expected: { claim, holder: 'world', source: 'memo' },
+          })).rejects.toThrow('TAKE_ROW_IDENTITY_MISMATCH');
+        }
+        expect((await dbRow(slug, 1)).resolved_at).toBeNull();
+      });
+
+      test('SQL btrim with IDENTITY_TRIM_CHARS strips exactly what JS trim strips', async () => {
+        // Every char JS trim strips, plus near-misses it keeps (U+180E, U+200B, NUL-free).
+        const probes = [...IDENTITY_TRIM_CHARS, '᠎', '​', 'x', '~', '|'];
+        for (const ch of probes) {
+          const v = `${ch}a${ch}`;
+          const rows = await engine().executeRaw<{ t: string }>(`SELECT btrim($1::text, $2::text) AS t`, [v, IDENTITY_TRIM_CHARS]);
+          expect(rows[0].t).toBe(v.trim());
         }
       });
     });
