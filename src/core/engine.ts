@@ -326,8 +326,8 @@ export interface TakeHit {
   score: number;            // search rank score (ts_rank for keyword, 1-cos_dist for vector)
 }
 
-import type { StaleTakeRow, TakeEmbeddingInput } from './takes-row-types.ts';
-export type { StaleTakeRow, TakeEmbeddingInput } from './takes-row-types.ts';
+import type { StaleTakeRow, TakeEmbeddingInput, TakeRowIdentity, TakesBatchOpts } from './takes-row-types.ts';
+export type { StaleTakeRow, TakeEmbeddingInput, TakeRowIdentity, TakesBatchOpts } from './takes-row-types.ts';
 
 /** Resolution metadata for resolveTake. */
 export interface TakeResolution {
@@ -352,6 +352,7 @@ export interface TakeResolution {
   unit?: string;       // 'usd' | 'pct' | 'count' | other
   source?: string;
   resolvedBy: string;  // slug or 'garry'
+  expected?: TakeRowIdentity; // optional: atomic identity-checked resolve (contract on TakeRowIdentity)
 }
 
 /** v0.30.0: scorecard aggregate. */
@@ -1799,9 +1800,9 @@ export interface BrainEngine {
    * Weight outside [0, 1] is clamped server-side and surfaces a stderr
    * warning per call (`TAKES_WEIGHT_CLAMPED`). Invalid `kind` values
    * fail the whole batch via the CHECK constraint — caller is responsible
-   * for parser validation upstream.
+   * for parser validation upstream. `opts.onConflict: 'ignore'`: see TakesBatchOpts.
    */
-  addTakesBatch(rows: TakeBatchInput[], opts?: BatchOpts): Promise<number>;
+  addTakesBatch(rows: TakeBatchInput[], opts?: TakesBatchOpts): Promise<number>;
 
   /** Persist embeddings for active take rows; inactive rows are ignored. */
   updateTakeEmbeddings(rows: TakeEmbeddingInput[], opts?: BatchOpts): Promise<number>;

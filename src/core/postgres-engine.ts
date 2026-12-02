@@ -4,7 +4,7 @@ import { readRelationalFanout, readAliases, readBacklinkCounts, readAdjacencyBoo
 import postgres from 'postgres';
 import type {
   BrainEngine,
-  BatchOpts,
+  BatchOpts, TakesBatchOpts,
   LinkBatchInput, TimelineBatchInput,
   ReservedConnection,
   DreamVerdict, DreamVerdictInput,
@@ -4493,7 +4493,7 @@ export class PostgresEngine implements BrainEngine {
     };
   }
 
-  async addTakesBatch(rowsIn: TakeBatchInput[], opts?: BatchOpts): Promise<number> {
+  async addTakesBatch(rowsIn: TakeBatchInput[], opts?: TakesBatchOpts): Promise<number> {
     return takesImpl.addTakesBatch(this.takesDeps, rowsIn, opts);
   }
 

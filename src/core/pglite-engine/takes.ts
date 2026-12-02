@@ -5,7 +5,7 @@
  */
 import type { PGlite } from '@electric-sql/pglite';
 import type {
-  BatchOpts,
+  BatchOpts, TakesBatchOpts, TakeRowIdentity,
   TakeBatchInput, Take, TakesListOpts, TakeHit, StaleTakeRow,
   TakeEmbeddingInput,
   TakeResolution, SynthesisEvidenceInput,
@@ -18,7 +18,7 @@ import type { BatchAuditSite } from '../retry.ts';
 import type { SqlValue } from '../sql-query.ts';
 import { deriveResolutionTuple, finalizeScorecard } from '../takes-resolution.ts';
 import { normalizeWeightForStorage } from '../takes-fence.ts';
-import { buildTakeRows } from '../batch-rows.ts';
+import { buildTakeRows, sanitizeForJsonb } from '../batch-rows.ts';
 import { staleTakeRowToRow, takeRowToTake, takeHitRowToHit } from '../utils.ts';
 import { privatePagesFilterFragment } from '../search/private-visibility.ts';
 
@@ -41,14 +41,43 @@ export interface PgliteTakesDeps {
   ): Promise<R[]>;
 }
 
-export async function addTakesBatch(deps: PgliteTakesDeps, rowsIn: TakeBatchInput[], opts?: BatchOpts): Promise<number> {
+/**
+ * Conflict clauses for addTakesBatch — fixed SQL text, never value-bearing.
+ * 'update' is the md→DB reconcile upsert (base columns only; resolution
+ * columns preserved). 'ignore' inserts absent rows only and never touches an
+ * existing (page_id, row_num) row — the resolve self-heal's insert-if-absent.
+ */
+const TAKES_ON_CONFLICT_UPDATE = `ON CONFLICT (page_id, row_num) DO UPDATE SET
+         claim         = EXCLUDED.claim,
+         kind          = EXCLUDED.kind,
+         holder        = EXCLUDED.holder,
+         weight        = EXCLUDED.weight,
+         since_date    = EXCLUDED.since_date,
+         until_date    = EXCLUDED.until_date,
+         source        = EXCLUDED.source,
+         superseded_by = EXCLUDED.superseded_by,
+         active        = EXCLUDED.active,
+         updated_at    = now()`;
+const TAKES_ON_CONFLICT_IGNORE = `ON CONFLICT (page_id, row_num) DO NOTHING`;
+
+/** Identity compare values as the batch writer would have stored them. */
+function storedIdentity(expected: TakeRowIdentity): { claim: string; holder: string; source: string } {
+  return {
+    claim: sanitizeForJsonb(expected.claim),
+    holder: expected.holder,
+    // null and '' both mean "no source cell"; compared as COALESCE(source, '').
+    source: expected.source == null ? '' : sanitizeForJsonb(expected.source),
+  };
+}
+
+export async function addTakesBatch(deps: PgliteTakesDeps, rowsIn: TakeBatchInput[], opts?: TakesBatchOpts): Promise<number> {
     if (rowsIn.length === 0) return 0;
     // v0.42.26: wrap in batchRetry to match links/timeline (takes was the only
     // batch primitive without retry resilience).
-    return deps.batchRetry(opts?.auditSite ?? 'addTakesBatch', opts?.signal, () => _addTakesBatchOnce(deps, rowsIn), rowsIn.length);
+    return deps.batchRetry(opts?.auditSite ?? 'addTakesBatch', opts?.signal, () => _addTakesBatchOnce(deps, rowsIn, opts?.onConflict ?? 'update'), rowsIn.length);
   }
 
-async function _addTakesBatchOnce(deps: PgliteTakesDeps, rowsIn: TakeBatchInput[]): Promise<number> {
+async function _addTakesBatchOnce(deps: PgliteTakesDeps, rowsIn: TakeBatchInput[], onConflict: 'update' | 'ignore'): Promise<number> {
     // #1861: JSONB jsonb_to_recordset instead of unnest(${arr}::text[]). Mirrors
     // PostgresEngine: `claim` is free LLM prose (array-literal crash hazard);
     // native recordset types + JSON-native numbers/booleans retire the per-engine
@@ -67,17 +96,7 @@ async function _addTakesBatchOnce(deps: PgliteTakesDeps, rowsIn: TakeBatchInput[
          page_id int, row_num int, claim text, kind text, holder text, weight real,
          since_date text, until_date text, source text, superseded_by int, active boolean
        )
-       ON CONFLICT (page_id, row_num) DO UPDATE SET
-         claim         = EXCLUDED.claim,
-         kind          = EXCLUDED.kind,
-         holder        = EXCLUDED.holder,
-         weight        = EXCLUDED.weight,
-         since_date    = EXCLUDED.since_date,
-         until_date    = EXCLUDED.until_date,
-         source        = EXCLUDED.source,
-         superseded_by = EXCLUDED.superseded_by,
-         active        = EXCLUDED.active,
-         updated_at    = now()
+       ${onConflict === 'ignore' ? TAKES_ON_CONFLICT_IGNORE : TAKES_ON_CONFLICT_UPDATE}
        RETURNING 1`,
       [],
       [{ rows }],
@@ -536,6 +555,7 @@ export async function supersedeTake(
   }
 
 export async function resolveTake(deps: PgliteTakesDeps, pageId: number, rowNum: number, resolution: TakeResolution): Promise<void> {
+    if (resolution.expected) return resolveTakeExpected(deps, pageId, rowNum, resolution, resolution.expected);
     const existingRes = await deps.db.query(
       `SELECT resolved_at FROM takes WHERE page_id = $1 AND row_num = $2`,
       [pageId, rowNum]
@@ -570,6 +590,59 @@ export async function resolveTake(deps: PgliteTakesDeps, pageId: number, rowNum:
         resolution.resolvedBy,
       ]
     );
+  }
+
+/**
+ * Identity-checked resolve: ONE atomic conditional UPDATE (no read-then-write
+ * window). Lands only when the row is unresolved AND still holds the expected
+ * claim/holder/source; zero rows → classify with a read (nothing written).
+ */
+async function resolveTakeExpected(
+  deps: PgliteTakesDeps, pageId: number, rowNum: number,
+  resolution: TakeResolution, expected: TakeRowIdentity,
+): Promise<void> {
+    const { quality, outcome } = deriveResolutionTuple(resolution);
+    const exp = storedIdentity(expected);
+    const updated = await deps.db.query(
+      `UPDATE takes SET
+         resolved_at      = now(),
+         resolved_quality = $3::text,
+         resolved_outcome = $4,
+         resolved_value   = $5::real,
+         resolved_unit    = $6::text,
+         resolved_source  = $7::text,
+         resolved_by      = $8,
+         updated_at       = now()
+       WHERE page_id = $1 AND row_num = $2
+         AND resolved_at IS NULL
+         AND claim = $9::text
+         AND holder = $10::text
+         AND COALESCE(source, '') = $11::text
+       RETURNING 1`,
+      [
+        pageId, rowNum,
+        quality,
+        outcome,
+        resolution.value ?? null,
+        resolution.unit ?? null,
+        resolution.source ?? null,
+        resolution.resolvedBy,
+        exp.claim, exp.holder, exp.source,
+      ]
+    );
+    if (updated.rows.length > 0) return;
+    const probe = await deps.db.query(
+      `SELECT resolved_at FROM takes WHERE page_id = $1 AND row_num = $2`,
+      [pageId, rowNum]
+    );
+    const row = probe.rows[0] as { resolved_at?: unknown } | undefined;
+    if (!row) {
+      throw new GBrainError('TAKE_ROW_NOT_FOUND', `take not found at page_id=${pageId} row=${rowNum}`, 'list takes with `gbrain takes <slug>`');
+    }
+    if (row.resolved_at) {
+      throw new GBrainError('TAKE_ALREADY_RESOLVED', `take ${pageId}#${rowNum} already resolved`, 'resolution is immutable; add a new take to record a new outcome');
+    }
+    throw new GBrainError('TAKE_ROW_IDENTITY_MISMATCH', `take ${pageId}#${rowNum} does not hold the expected claim/holder/source; nothing was resolved`, 're-read the row and retry with its current identity');
   }
 
   /**

@@ -27,7 +27,10 @@
  * touches base columns only (resolution columns preserved). resolve mirrors
  * via engine.resolveTake (resolution fields aren't in TakeBatchInput);
  * a drifted DB missing the row is self-healed by upserting the base row
- * first — md is the truth being propagated.
+ * first — md is the truth being propagated. A resolve that carries an
+ * expected row identity is compared against the fence row under the lock
+ * before any write ('row_identity_mismatch'), and its mirror resolve is an
+ * identity-checked conditional UPDATE with an insert-if-absent self-heal.
  *
  * Holder fence (remote callers): callers pass `allowList` (null/undefined =
  * trusted local, unfenced; [] = deny-all). Row-level checks look up the
@@ -39,7 +42,7 @@
 
 import { readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { BrainEngine, TakeBatchInput, TakeKind } from './engine.ts';
+import type { BrainEngine, TakeBatchInput, TakeKind, TakeRowIdentity } from './engine.ts';
 import {
   parseTakesFence,
   renderTakesFence,
@@ -66,6 +69,7 @@ export type TakesWriteErrorCode =
   | 'mirror_unavailable'  // sync.repo_path unset, page file absent, or write target escapes the source root
   | 'page_locked'         // lock contention within the timeout (retryable)
   | 'fence_unparsed'      // the page's fence has parser-skipped rows a whole-fence re-render would delete
+  | 'row_identity_mismatch' // resolve with an expectation: the row no longer holds the expected call
   | 'invalid_input';      // free-text field carries control chars, fence markers, or out-of-range values
 
 export class TakesWriteError extends Error {
@@ -693,6 +697,18 @@ export async function supersedeTakeOnPage(
 
 export type ResolveQuality = 'correct' | 'incorrect' | 'partial' | 'unresolvable';
 
+/**
+ * The row identity a caller read before deciding to resolve: which call it
+ * believes sits at the row number. Compared by exact string equality against
+ * the PARSED fence cells (trimmed, strikethrough stripped, `\|` decoded);
+ * `source` null or '' means "no source cell".
+ */
+export interface ExpectedTakeIdentity {
+  claim: string;
+  holder: string;
+  source: string | null;
+}
+
 export interface ResolveTakeInput {
   quality: ResolveQuality;
   /** Evidence text (stored as the resolution source). */
@@ -700,6 +716,40 @@ export interface ResolveTakeInput {
   value?: number;
   unit?: string;
   resolvedBy: string;
+  /**
+   * Optional expected row identity. When set, the resolve refuses with
+   * 'row_identity_mismatch' (no markdown write, no DB mirror call) unless the
+   * fence row at `rowNum` holds exactly this claim/holder/source — checked
+   * under the page lock, before any other row-state check. The DB mirror is
+   * then resolved with the same identity as an atomic conditional UPDATE.
+   * Unset → historical behavior (row addressed by number only).
+   */
+  expected?: ExpectedTakeIdentity;
+}
+
+/**
+ * Which identity fields of `row` differ from `expected`. Field names only —
+ * never values — so the refusal never echoes row content.
+ */
+function identityMismatches(row: ParsedTake, expected: ExpectedTakeIdentity): string[] {
+  const diffs: string[] = [];
+  if (row.claim !== expected.claim) diffs.push('claim');
+  if (row.holder !== expected.holder) diffs.push('holder');
+  if ((row.source ?? '') !== (expected.source ?? '')) diffs.push('source');
+  return diffs;
+}
+
+function assertValidExpectation(expected: ExpectedTakeIdentity | undefined): void {
+  if (expected === undefined) return;
+  if (expected === null || typeof expected !== 'object'
+    || typeof expected.claim !== 'string' || expected.claim.length === 0
+    || typeof expected.holder !== 'string' || expected.holder.length === 0
+    || (expected.source !== null && typeof expected.source !== 'string')) {
+    throw new TakesWriteError(
+      'invalid_input',
+      'expected row identity needs non-empty claim and holder strings and a source string ("" or null = no source cell).',
+    );
+  }
 }
 
 export async function resolveTakeOnPage(
@@ -710,6 +760,7 @@ export async function resolveTakeOnPage(
   assertSafeCellText('evidence', input.evidence);
   assertSafeCellText('unit', input.unit);
   assertSafeCellText('resolved_by', input.resolvedBy);
+  assertValidExpectation(input.expected);
   return withTakesLock(target, async () => {
     const pageId = await getPageId(target.engine, target.slug, target.sourceId);
     const { path, writeRoot } = await resolveTakesFilePath(
@@ -719,6 +770,21 @@ export async function resolveTakeOnPage(
     const parsed = parseTakesFence(body);
     assertFenceRoundTrips(parsed); // F1: refuse a whole-fence re-render that would drop skipped rows.
     const targetRow = findFenceRow(parsed.takes, rowNum, target.allowList, target.slug);
+    // Expected-identity compare: inside this same lock, on the row just read,
+    // BEFORE already_resolved/row_inactive (a different call sitting resolved
+    // or superseded at this row number must report the mismatch) and before
+    // any write. findFenceRow ran first, so a holder-fenced row still presents
+    // as row_not_found and the compare never reveals hidden content.
+    if (input.expected) {
+      const diffs = identityMismatches(targetRow, input.expected);
+      if (diffs.length > 0) {
+        throw new TakesWriteError(
+          'row_identity_mismatch',
+          `Row #${rowNum} on ${target.slug} no longer holds the expected take (${diffs.join(', ')} differ) — nothing was written.`,
+          'Re-read the page\'s takes and retry against the row that holds the intended call.',
+        );
+      }
+    }
     if (targetRow.resolvedAt) {
       throw new TakesWriteError('already_resolved', `Row #${rowNum} on ${target.slug} is already resolved.`);
     }
@@ -748,6 +814,12 @@ export async function resolveTakeOnPage(
     // then resolve): the markdown is the truth being propagated.
     // One shared argument object so the self-heal retry can never silently
     // diverge from the primary call.
+    // With an expectation, the mirror resolve carries the (just-verified)
+    // fence identity so the DB row is resolved only if it holds the same call
+    // — one atomic conditional UPDATE in the engine, never by address alone.
+    const mirrorExpected: TakeRowIdentity | undefined = input.expected
+      ? { claim: targetRow.claim, holder: targetRow.holder, source: targetRow.source ?? null }
+      : undefined;
     const resolveArgs = {
       quality: input.quality,
       outcome,
@@ -755,6 +827,7 @@ export async function resolveTakeOnPage(
       unit: input.unit,
       source: input.evidence,
       resolvedBy: input.resolvedBy,
+      ...(mirrorExpected ? { expected: mirrorExpected } : {}),
     };
     // P1-4/F4: md is canonical + already written — a failed DB mirror (incl. a
     // failed self-heal) is healed by the next reconcile, so it surfaces as a
@@ -766,12 +839,25 @@ export async function resolveTakeOnPage(
     } catch (err) {
       if (err instanceof Error && err.message.includes('TAKE_ROW_NOT_FOUND')) {
         try {
-          await target.engine.addTakesBatch([toBatchInput(pageId, targetRow)]);
+          // With an expectation the self-heal is insert-if-absent: a row that
+          // appeared concurrently at this address is never overwritten, and
+          // the identity-checked resolve below then refuses it (mismatch →
+          // mirror_warning) unless it holds the same call. Without one, the
+          // historical reconcile upsert is kept unchanged.
+          await target.engine.addTakesBatch(
+            [toBatchInput(pageId, targetRow)],
+            mirrorExpected ? { onConflict: 'ignore' } : undefined,
+          );
           await target.engine.resolveTake(pageId, rowNum, resolveArgs);
         } catch (healErr) {
           mirrorWarning = mirrorErrorMessage(healErr);
         }
       } else {
+        // Incl. TAKE_ROW_IDENTITY_MISMATCH: the DB row at this address holds
+        // another call — never repaired by address here. md (already correct)
+        // stays canonical; the warning tells the caller the DB mirror is
+        // behind (the md→DB takes reconcile carries base columns only, so it
+        // does not propagate resolution fields).
         mirrorWarning = mirrorErrorMessage(err);
       }
     }

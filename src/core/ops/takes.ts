@@ -20,6 +20,7 @@ import {
   resolveTakeOnPage,
   resolveTakesRepoDir,
   TakesWriteError,
+  type ExpectedTakeIdentity,
 } from '../takes-write.ts';
 import { embedQuery } from '../embedding.ts';
 import { privatePagesFilterFragment } from '../search/private-visibility.ts';
@@ -361,6 +362,13 @@ function mapTakesWriteError(err: unknown): never {
       }
       case 'already_resolved':
         throw new OperationError('invalid_params', err.message, err.hint ?? 'Resolved takes are immutable; supersede instead.');
+      case 'row_identity_mismatch': {
+        // Distinct, stable code: the row number now holds a different call
+        // than the caller read. Nothing was written (md or DB).
+        const e = new OperationError('row_identity_mismatch', err.message, err.hint);
+        e.detail = 'row_identity_mismatch';
+        throw e;
+      }
       case 'fence_unparsed':
       case 'row_inactive':
       case 'no_fields':
@@ -513,6 +521,52 @@ const takes_supersede: Operation = {
   },
 };
 
+/**
+ * takes_resolve's optional expected row identity. expected_claim +
+ * expected_holder turn the expectation on and must come together (one
+ * without the other, a non-string, or an empty value → invalid_params).
+ * expected_source completes it: a non-empty string must equal the row's
+ * source cell; absent / "" / null all mean "the row has NO source cell" —
+ * one canonical absence, because the MCP dispatch layer already normalizes
+ * "" and null on optional params to "not provided" (validate-params.ts), so
+ * a separate "missing source" state could not be expressed over MCP. A
+ * forgotten expected_source therefore fails CLOSED (mismatch) on a row that
+ * has a source. expected_source alone (no claim/holder) → invalid_params.
+ */
+function parseResolveExpectation(p: Record<string, unknown>): ExpectedTakeIdentity | undefined {
+  const has = (k: string) => p[k] !== undefined && p[k] !== null;
+  const hasClaim = has('expected_claim');
+  const hasHolder = has('expected_holder');
+  const sourceRaw = p.expected_source;
+  const hasSource = sourceRaw !== undefined && sourceRaw !== null && sourceRaw !== '';
+  if (!hasClaim && !hasHolder) {
+    if (hasSource) {
+      throw new OperationError(
+        'invalid_params',
+        'expected_source needs expected_claim and expected_holder (missing: expected_claim, expected_holder).',
+        'Pass expected_claim + expected_holder (+ expected_source when the row has one), or none of them.',
+      );
+    }
+    return undefined;
+  }
+  if (!hasClaim || !hasHolder) {
+    throw new OperationError(
+      'invalid_params',
+      `expected_claim and expected_holder form one expectation — pass both or neither (missing: ${hasClaim ? 'expected_holder' : 'expected_claim'}).`,
+      'Pass expected_claim + expected_holder (+ expected_source when the row has one), or none of them.',
+    );
+  }
+  const claim = p.expected_claim;
+  const holder = p.expected_holder;
+  if (typeof claim !== 'string' || typeof holder !== 'string' || claim.length === 0 || holder.length === 0) {
+    throw new OperationError('invalid_params', 'expected_claim and expected_holder must be non-empty strings.');
+  }
+  if (hasSource && typeof sourceRaw !== 'string') {
+    throw new OperationError('invalid_params', 'expected_source must be a string.');
+  }
+  return { claim, holder, source: hasSource ? (sourceRaw as string) : null };
+}
+
 const takes_resolve: Operation = {
   name: 'takes_resolve',
   description:
@@ -520,7 +574,14 @@ const takes_resolve: Operation = {
     'evidence text and measured value/unit. Resolutions feed the calibration scorecard. ' +
     'Remote callers: resolved_by is SERVER-STAMPED as mcp:<client> (any passed value is ' +
     'ignored) so agent resolutions stay segregable from owner ground truth; the target row ' +
-    'must be in the caller\'s holder allow-list. Markdown-canonical.',
+    'must be in the caller\'s holder allow-list. Markdown-canonical. ' +
+    'Optional expected_claim + expected_holder (+ expected_source) pin WHICH call you mean: ' +
+    'claim and holder must be passed together; expected_source omitted/empty means the row ' +
+    'has NO source. The row is resolved only if it still holds exactly that ' +
+    'claim/holder/source, checked under the page lock; otherwise error code ' +
+    '"row_identity_mismatch" (detail "row_identity_mismatch", message "Row #N on <slug> no ' +
+    'longer holds the expected take (<fields> differ) — nothing was written.") and nothing ' +
+    'is written. Re-read the takes and retry against the right row.',
   params: {
     slug: { type: 'string', required: true, description: 'Page slug.' },
     row_num: { type: 'number', required: true, description: 'Take row number to resolve.' },
@@ -529,6 +590,9 @@ const takes_resolve: Operation = {
     value: { type: 'number', required: false, description: 'Measured value, when the claim was quantitative.' },
     unit: { type: 'string', required: false, description: 'Unit for value (usd | pct | count | ...).' },
     resolved_by: { type: 'string', required: false, description: 'Resolver identity. Remote callers: SERVER-STAMPED mcp:<client>, client value ignored. Local default: the configured owner holder.' },
+    expected_claim: { type: 'string', required: false, description: 'Expected claim text at row_num (exact, as takes_list shows it). Must be passed together with expected_holder.' },
+    expected_holder: { type: 'string', required: false, description: 'Expected holder at row_num (exact). Must be passed together with expected_claim.' },
+    expected_source: { type: 'string', required: false, description: 'Expected source at row_num (exact). Omitted or "" = the row has NO source (a row that has one then mismatches). Only valid with expected_claim + expected_holder.' },
   },
   scope: 'write',
   mutating: true,
@@ -537,7 +601,13 @@ const takes_resolve: Operation = {
     const slug = p.slug as string;
     enforceClientSlugFence(ctx, slug, 'takes_resolve');
     validatePageSlug(slug); // defense-in-depth, matching put_page
-    if (ctx.dryRun) return { dry_run: true, action: 'takes_resolve', slug, row_num: p.row_num };
+    const expected = parseResolveExpectation(p);
+    if (ctx.dryRun) {
+      return {
+        dry_run: true, action: 'takes_resolve', slug, row_num: p.row_num,
+        ...(expected ? { expected: { claim: expected.claim, holder: expected.holder, source: expected.source ?? '' } } : {}),
+      };
+    }
     const brainDir = await opBrainDir(ctx);
     // CV6 posture: remote resolutions are provenance-stamped server-side —
     // clamp + sanitize the client id: hostile DCR client names must not carry
@@ -562,6 +632,7 @@ const takes_resolve: Operation = {
           value: p.value as number | undefined,
           unit: p.unit as string | undefined,
           resolvedBy,
+          ...(expected ? { expected } : {}),
         },
       );
       return { slug, row_num: rowNum, quality, resolved_by: resolvedBy, ...mirrorWarnFields(mirror) };
